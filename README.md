@@ -4,6 +4,7 @@ This project contains multiple Go applications for audio streaming and intercom 
 
 1. **Intercom WebRTC Client** - A complete WebRTC client using the [Pion WebRTC](https://github.com/pion/webrtc) library for intercom systems
 2. **AES67 Audio Stream Receiver** - A dedicated receiver for logging and monitoring AES67 audio streams over RTP
+3. **AES67 to WHIP Converter** - Converts AES67 audio streams to WHIP (WebRTC-HTTP Ingestion Protocol) for streaming to WebRTC endpoints
 
 ## Features
 
