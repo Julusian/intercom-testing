@@ -1,6 +1,9 @@
-# Intercom WebRTC Go Client
+# Intercom Go Test Project
 
-A complete WebRTC client implementation in Go using the [Pion WebRTC](https://github.com/pion/webrtc) library. This client connects to an intercom system, receives audio streams, and plays them through your speakers in real-time. The signaling implementation follows the [Eyevinn intercom frontend](https://github.com/Eyevinn/intercom-frontend) reference.
+This project contains multiple Go applications for audio streaming and intercom testing:
+
+1. **Intercom WebRTC Client** - A complete WebRTC client using the [Pion WebRTC](https://github.com/pion/webrtc) library for intercom systems
+2. **AES67 Audio Stream Receiver** - A dedicated receiver for logging and monitoring AES67 audio streams over RTP
 
 ## Features
 
