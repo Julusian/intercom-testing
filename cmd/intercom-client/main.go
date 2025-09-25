@@ -21,13 +21,16 @@ import (
 
 // Simple WebRTC client that logs audio frames and data messages
 type Client struct {
-	pc          *webrtc.PeerConnection
-	ctx         context.Context
-	cancel      context.CancelFunc
-	serverURL   string
-	sessionID   string
-	audioCtx    *oto.Context
-	audioPlayer *oto.Player
+	pc             *webrtc.PeerConnection
+	ctx            context.Context
+	cancel         context.CancelFunc
+	serverURL      string
+	sessionID      string
+	audioCtx       *oto.Context
+	currentTrackID string
+	audioPlayer    *oto.Player
+	audioWriter    *io.PipeWriter
+	trackCancel    context.CancelFunc
 }
 
 // DataChannelMessage represents messages on the data channel
@@ -174,7 +177,7 @@ func (c *Client) setupHandlers() {
 			track.ID(), track.Kind(), track.Codec().MimeType)
 
 		if track.Kind() == webrtc.RTPCodecTypeAudio {
-			go c.handleAudioTrack(track)
+			c.handleNewAudioTrack(track)
 		}
 	})
 
@@ -199,7 +202,47 @@ func (c *Client) setupHandlers() {
 	}
 }
 
-func (c *Client) handleAudioTrack(track *webrtc.TrackRemote) {
+func (c *Client) handleNewAudioTrack(track *webrtc.TrackRemote) {
+	// Stop any existing audio track first
+	c.stopCurrentAudioTrack()
+
+	log.Printf("🎵 Starting new audio track: %s", track.ID())
+	c.currentTrackID = track.ID()
+
+	// Create a cancellable context for this specific track
+	trackCtx, trackCancel := context.WithCancel(c.ctx)
+	c.trackCancel = trackCancel
+
+	go c.handleAudioTrack(track, trackCtx)
+}
+
+func (c *Client) stopCurrentAudioTrack() {
+	if c.currentTrackID != "" {
+		log.Printf("🛑 Stopping current audio track: %s", c.currentTrackID)
+
+		// Cancel the current track's context
+		if c.trackCancel != nil {
+			c.trackCancel()
+		}
+
+		// Close current audio player and writer
+		if c.audioPlayer != nil {
+			c.audioPlayer.Close()
+			c.audioPlayer = nil
+		}
+		if c.audioWriter != nil {
+			c.audioWriter.Close()
+			c.audioWriter = nil
+		}
+
+		// Give a moment for cleanup
+		time.Sleep(100 * time.Millisecond)
+
+		c.currentTrackID = ""
+	}
+}
+
+func (c *Client) handleAudioTrack(track *webrtc.TrackRemote, trackCtx context.Context) {
 	log.Printf("🎵 Starting to handle audio track: %s", track.ID())
 	frameCount := 0
 
@@ -212,25 +255,38 @@ func (c *Client) handleAudioTrack(track *webrtc.TrackRemote) {
 
 	// Create a pipe for streaming audio data
 	audioReader, audioWriter := io.Pipe()
+	c.audioWriter = audioWriter // Store reference for cleanup
 
 	// Create audio player with the reader
 	audioPlayer := c.audioCtx.NewPlayer(audioReader)
+	c.audioPlayer = audioPlayer // Store reference for cleanup
 	audioPlayer.Play()
 	log.Printf("🔊 Started audio playback for track %s", track.ID())
 
 	// Start a goroutine to handle audio writing
 	go func() {
-		defer audioWriter.Close()
-		defer audioPlayer.Close()
+		defer func() {
+			log.Printf("🎵 Audio handler for track %s finished", track.ID())
+			audioWriter.Close()
+			audioPlayer.Close()
+		}()
 
 		for {
 			select {
+			case <-trackCtx.Done():
+				log.Printf("🎵 Track %s context cancelled", track.ID())
+				return
 			case <-c.ctx.Done():
+				log.Printf("🎵 Client context cancelled for track %s", track.ID())
 				return
 			default:
 				packet, _, err := track.ReadRTP()
 				if err != nil {
-					log.Printf("❌ Error reading RTP: %v", err)
+					if trackCtx.Err() != nil {
+						// Context was cancelled, this is expected
+						return
+					}
+					log.Printf("❌ Error reading RTP from track %s: %v", track.ID(), err)
 					return
 				}
 
@@ -244,7 +300,7 @@ func (c *Client) handleAudioTrack(track *webrtc.TrackRemote) {
 					// Decode Opus to int16 PCM samples
 					samplesDecoded, err := opusDecoder.Decode(packet.Payload, pcmSamples)
 					if err != nil {
-						log.Printf("❌ Opus decode error: %v", err)
+						log.Printf("❌ Opus decode error for track %s: %v", track.ID(), err)
 						continue
 					}
 
@@ -260,7 +316,11 @@ func (c *Client) handleAudioTrack(track *webrtc.TrackRemote) {
 					// Write PCM data to audio player
 					_, writeErr := audioWriter.Write(audioData)
 					if writeErr != nil {
-						log.Printf("❌ Error writing audio: %v", writeErr)
+						if trackCtx.Err() != nil {
+							// Context was cancelled, this is expected
+							return
+						}
+						log.Printf("❌ Error writing audio for track %s: %v", track.ID(), writeErr)
 						return
 					}
 				}
@@ -575,10 +635,8 @@ func (c *Client) deleteSession() error {
 func (c *Client) Close() error {
 	c.cancel()
 
-	// Clean up audio resources
-	if c.audioPlayer != nil {
-		c.audioPlayer.Close()
-	}
+	// Clean up current audio track
+	c.stopCurrentAudioTrack()
 
 	// Clean up session on the server
 	if err := c.deleteSession(); err != nil {
