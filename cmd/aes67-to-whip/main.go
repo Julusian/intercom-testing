@@ -54,6 +54,9 @@ type AES67ToWHIPConverter struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
+	// Connection management
+	connectionMutex sync.Mutex
+
 	// Statistics
 	packetsReceived    uint64
 	audioFramesCreated uint64
@@ -150,6 +153,8 @@ func (c *AES67ToWHIPConverter) Start() error {
 	// Start statistics reporting
 	go c.statisticsLoop()
 
+	// Connection monitoring removed - let WebRTC handle its own lifecycle
+
 	log.Printf("AES67 to WHIP converter started successfully")
 	return nil
 }
@@ -180,11 +185,8 @@ func (c *AES67ToWHIPConverter) setupWebRTC() error {
 		return err
 	}
 
-	// Create SettingEngine for WHIP compliance
+	// Use minimal SettingEngine - let WebRTC use defaults like browsers do
 	settingEngine := webrtc.SettingEngine{}
-
-	// WHIP spec: Client may use setup:active, server must use setup:passive
-	settingEngine.SetAnsweringDTLSRole(webrtc.DTLSRoleClient)
 
 	// Configure DTLS and SRTP for WHIP compliance
 	// Bundle and RTCP mux will be configured in the peer connection config
@@ -195,16 +197,11 @@ func (c *AES67ToWHIPConverter) setupWebRTC() error {
 		webrtc.WithSettingEngine(settingEngine),
 	)
 
-	// Create PeerConnection - minimal config for same-LAN connectivity
+	// Use browser-like WebRTC configuration - simple and reliable
 	config := webrtc.Configuration{
 		ICEServers: []webrtc.ICEServer{
-			{
-				URLs: []string{"stun:stun.l.google.com:19302"},
-			},
+			{URLs: []string{"stun:stun.l.google.com:19302"}},
 		},
-		// WHIP requires bundle and RTCP mux
-		BundlePolicy:  webrtc.BundlePolicyMaxBundle,
-		RTCPMuxPolicy: webrtc.RTCPMuxPolicyRequire,
 	}
 
 	var err error
@@ -232,10 +229,33 @@ func (c *AES67ToWHIPConverter) setupWebRTC() error {
 	// Set up connection state handlers for essential monitoring
 	c.peerConnection.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		log.Printf("WebRTC connection: %s", state.String())
+		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
+			log.Printf("WebRTC connection lost - audio streaming stopped")
+		}
 	})
 
 	c.peerConnection.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
 		log.Printf("ICE connection: %s", state.String())
+		if state == webrtc.ICEConnectionStateFailed {
+			log.Printf("ICE connection failed - network connectivity issues")
+		} else if state == webrtc.ICEConnectionStateDisconnected {
+			log.Printf("ICE connection lost - attempting to reconnect")
+		} else if state == webrtc.ICEConnectionStateConnected {
+			log.Printf("ICE connection established successfully")
+		} else if state == webrtc.ICEConnectionStateCompleted {
+			log.Printf("ICE connection completed - optimal path found")
+		}
+	})
+
+	// Enhanced ICE candidate logging for debugging
+	candidateCount := 0
+	c.peerConnection.OnICECandidate(func(candidate *webrtc.ICECandidate) {
+		if candidate == nil {
+			log.Printf("ICE candidate gathering complete (found %d candidates)", candidateCount)
+			return
+		}
+		candidateCount++
+		log.Printf("ICE candidate %d: %s (%s:%s)", candidateCount, candidate.Typ.String(), candidate.Protocol.String(), candidate.Address)
 	})
 
 	return nil
@@ -327,22 +347,39 @@ func (c *AES67ToWHIPConverter) setupDebugAudio() error {
 
 // connectToWHIP establishes WHIP connection
 func (c *AES67ToWHIPConverter) connectToWHIP() error {
-	// Create offer with WHIP-compliant options
-	offerOptions := &webrtc.OfferOptions{
-		OfferAnswerOptions: webrtc.OfferAnswerOptions{
-			VoiceActivityDetection: false, // Disable VAD for consistent audio streaming
-		},
-	}
-	offer, err := c.peerConnection.CreateOffer(offerOptions)
+	// Create standard offer - let WebRTC use defaults
+	offer, err := c.peerConnection.CreateOffer(nil)
 	if err != nil {
 		return fmt.Errorf("failed to create offer: %v", err)
 	}
 
 	// SDP offer generated successfully
 
-	// Set local description
+	// Set local description - this starts ICE gathering
 	if err := c.peerConnection.SetLocalDescription(offer); err != nil {
 		return fmt.Errorf("failed to set local description: %v", err)
+	}
+
+	// Wait for ICE gathering to complete - check current state first to avoid race
+	if c.peerConnection.ICEGatheringState() == webrtc.ICEGatheringStateComplete {
+		log.Printf("ICE gathering already complete")
+	} else {
+		// Set up completion channel and wait
+		gatherComplete := make(chan struct{})
+		c.peerConnection.OnICEGatheringStateChange(func(state webrtc.ICEGathererState) {
+			log.Printf("ICE gathering: %s", state.String())
+			if state == webrtc.ICEGathererStateComplete {
+				close(gatherComplete)
+			}
+		})
+
+		// Wait with timeout
+		select {
+		case <-gatherComplete:
+			log.Printf("ICE gathering completed")
+		case <-time.After(3 * time.Second):
+			log.Printf("ICE gathering timeout, proceeding anyway")
+		}
 	}
 
 	// Send WHIP request
@@ -579,15 +616,31 @@ func (c *AES67ToWHIPConverter) processWebRTCAudio(samples []int16) {
 		Duration: time.Millisecond * 10, // 10ms frames for lower latency
 	}
 
-	// Check connection state before writing
+	// Use lock to safely access connection during potential restarts
+	c.connectionMutex.Lock()
+	defer c.connectionMutex.Unlock()
+
+	// Check if connection and track exist before writing
+	if c.peerConnection == nil || c.audioTrack == nil {
+		return // Connection is being restarted
+	}
+
 	connectionState := c.peerConnection.ConnectionState()
 
 	// Write to WebRTC track only if connection is established
 	if connectionState == webrtc.PeerConnectionStateConnected {
 		if err := c.audioTrack.WriteSample(sample); err != nil {
-			log.Printf("Failed to write Opus sample to WebRTC: %v", err)
+			// Log write errors occasionally to avoid spam
+			if c.audioFramesSent%1000 == 0 {
+				log.Printf("Failed to write Opus sample to WebRTC: %v", err)
+			}
 		} else {
 			c.audioFramesSent++
+		}
+	} else {
+		// Log connection state issues occasionally
+		if c.audioFramesCreated%1000 == 0 {
+			log.Printf("Not sending audio - WebRTC state: %s", connectionState.String())
 		}
 	}
 }
@@ -686,6 +739,45 @@ func (ab *AudioBuffer) GetSamples(count int) []int16 {
 	return samples
 }
 
+// connectionMonitorLoop monitors connection state and detects stuck connections
+func (c *AES67ToWHIPConverter) connectionMonitorLoop() {
+	ticker := time.NewTicker(5 * time.Second) // Check every 5 seconds for faster detection
+	defer ticker.Stop()
+
+	var stuckCount int
+
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-ticker.C:
+			connectionState := c.peerConnection.ConnectionState()
+			iceState := c.peerConnection.ICEConnectionState()
+
+			// Just monitor connection state without interference
+			if connectionState == webrtc.PeerConnectionStateConnecting &&
+				iceState == webrtc.ICEConnectionStateChecking {
+				stuckCount++
+				if stuckCount == 1 {
+					log.Printf("ICE connectivity checks in progress...")
+				} else if stuckCount >= 6 { // Log if stuck for 30+ seconds
+					log.Printf("ICE connectivity checks taking unusually long (%ds)", stuckCount*5)
+				}
+			} else if connectionState == webrtc.PeerConnectionStateConnected {
+				if stuckCount > 0 {
+					log.Printf("Connection established after %ds", stuckCount*5)
+				}
+				stuckCount = 0
+			} else if connectionState == webrtc.PeerConnectionStateFailed {
+				log.Printf("Connection failed permanently")
+				stuckCount = 0
+			} else {
+				stuckCount = 0
+			}
+		}
+	}
+}
+
 // statisticsLoop reports conversion statistics
 func (c *AES67ToWHIPConverter) statisticsLoop() {
 	ticker := time.NewTicker(10 * time.Second)
@@ -699,6 +791,38 @@ func (c *AES67ToWHIPConverter) statisticsLoop() {
 			c.reportStatistics()
 		}
 	}
+}
+
+// restartConnection closes current WebRTC connection and creates a new one with different strategies
+func (c *AES67ToWHIPConverter) restartConnection() {
+	c.connectionMutex.Lock()
+	defer c.connectionMutex.Unlock()
+
+	log.Printf("Restarting WebRTC connection...")
+
+	// Close current connection
+	if c.peerConnection != nil {
+		c.peerConnection.Close()
+	}
+
+	// Variable delay to avoid thundering herd and let network settle
+	// Random delay between 500ms-2000ms to spread out retry attempts
+	delay := time.Duration(500+(time.Now().UnixNano()%1500)) * time.Millisecond
+	time.Sleep(delay)
+
+	// Recreate WebRTC connection
+	if err := c.setupWebRTC(); err != nil {
+		log.Printf("Failed to recreate WebRTC connection: %v", err)
+		return
+	}
+
+	// Reconnect to WHIP endpoint
+	if err := c.connectToWHIP(); err != nil {
+		log.Printf("Failed to reconnect to WHIP endpoint: %v", err)
+		return
+	}
+
+	log.Printf("WebRTC connection restarted successfully")
 }
 
 // reportStatistics logs current statistics
